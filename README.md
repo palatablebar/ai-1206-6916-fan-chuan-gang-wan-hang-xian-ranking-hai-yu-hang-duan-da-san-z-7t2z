@@ -2,7 +2,7 @@
 
 # 帆船港湾航线精排与海域航段打散及阵风窗口时效重排 (`sail_regatta_rank`)
 
-面向港湾帆船训练基地与离岸训练编队的航线排序引擎，基于 Python 3.11 纯标准库实现船长资格与吃水请求清洗、单趟 Welford 涌浪/阵风特征标准化、平移 LogSumExp 与温度缩放精排、Helmholtz 自由能异常海况拒识、滑动窗海域打散与 `Decimal` 最大余额法配额分配、大风预警半开窗剔除、SQLite WAL 策略版本乐观锁与跨模块配置失效、防篡改台账导出及离线评测。
+面向港湾帆船训练基地与离岸训练编队的航线排序引擎，基于 Python 3.11 纯标准库实现船长资格与吃水请求清洗、单趟 Welford 涌浪/阵风特征标准化、平移 LogSumExp 与温度缩放精排、Helmholtz 自由能异常海况拒识、滑动窗海域打散与 `Decimal` 最大余额法配额分配、大风预警半开窗剔除、**内湾名单“预警范围 × 测报时效”准入门禁与上游预警更新失效**、SQLite WAL 策略版本乐观锁与跨模块配置失效、防篡改台账导出及离线评测。
 
 ## 快速运行
 
@@ -17,10 +17,23 @@ PYTHONPATH=src python3 -m sail_regatta_rank.cli demo
 PYTHONPATH=src python3 -m sail_regatta_rank.cli degraded
 ```
 
+### 内湾训练名单：签发 / 原证据重试 / 上游预警更新失效
+```bash
+PYTHONPATH=src python3 -m sail_regatta_rank.cli bay-roster \
+  --input sample_data/inner_bay_roster_request.json
+# 同一请求、同一原证据再次执行：幂等回放，台账不重复记账
+PYTHONPATH=src python3 -m sail_regatta_rank.cli bay-roster \
+  --input sample_data/inner_bay_roster_request.json
+# 上游预警修订波及内湾：受影响已发名单置为 INVALIDATED
+PYTHONPATH=src python3 -m sail_regatta_rank.cli bay-warning-update \
+  --input sample_data/inner_bay_warning_update.json
+```
+
 ### 启动 HTTP API 服务（默认端口 8000，Compose 映射 `19416:8000`）
 ```bash
 PYTHONPATH=src python3 -m sail_regatta_rank.cli serve --host 0.0.0.0 --port 8000
 ```
+内湾名单接口：`POST /api/inner-bay/roster`（签发/幂等重试）、`GET /api/inner-bay/rosters`、`GET /api/inner-bay/roster?roster_id=`、`POST /api/inner-bay/warnings/update`。
 
 ## 核心子包结构
 
@@ -29,6 +42,7 @@ PYTHONPATH=src python3 -m sail_regatta_rank.cli serve --host 0.0.0.0 --port 8000
 - `leg_safety_ranker`：平移 LogSumExp/Softmax 适航精排、温度校准、自由能 OOD 拒识与动态掩码批不变性推理
 - `sector_div_mixer`：海域航段滑动窗口防连屏打散与 `Decimal` 最大余额法配额分配
 - `gust_window_rerank`：大风预警严格半开窗口 `[gale_start, gale_end)` 剔除与适航风窗时间衰减加权
+- `inner_bay_roster`：内湾训练名单准入门禁——结合预警正式范围（海域/指定航段/覆盖列表/进湾 watch）与测报时效（新鲜 SLA、硬过期、完整度）判定航段能否进入 Welford 标准化与适航评分；受警航段硬剔除且不参与评分；整单拒绝仍把全部排除项写入哈希链台账；`(request_id, evidence_hash)` 幂等记账；上游预警修订波及内湾时把受影响已发名单置 `INVALIDATED`
 - `regatta_policy_vault`：海域配额与阵风阈值发布/回滚、SQLite WAL `BEGIN IMMEDIATE` 乐观锁与 `config_hash` 广播失效
-- `sail_rank_ledger`：航线终排与预警拦截哈希链台账及原子 `os.replace` JSON 导出
+- `sail_rank_ledger`：航线终排与预警拦截哈希链台账（支持 `idempotency_key` 幂等追加）及原子 `os.replace` JSON 导出
 - `regatta_eval_suite`：NDCG@K、MRR、海域多样性熵与空集安全评测探针

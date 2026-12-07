@@ -65,9 +65,18 @@ class SailRankLedgerService:
                 quota_summary_json TEXT NOT NULL,
                 prev_hash TEXT NOT NULL,
                 entry_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                idempotency_key TEXT
             )
             """
+        )
+        # Migration for databases created before idempotent roster accounting.
+        columns = {str(row["name"]) for row in self._conn.execute("PRAGMA table_info(rank_ledger)").fetchall()}
+        if "idempotency_key" not in columns:
+            self._conn.execute("ALTER TABLE rank_ledger ADD COLUMN idempotency_key TEXT")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_rank_ledger_idempotency "
+            "ON rank_ledger(idempotency_key) WHERE idempotency_key IS NOT NULL"
         )
 
     def close(self) -> None:
@@ -113,6 +122,13 @@ class SailRankLedgerService:
             created_at=str(row["created_at"]),
         )
 
+    def get_entry_by_id(self, entry_id: str) -> SailLedgerEntry | None:
+        """Fetch a single ledger entry by its deterministic entry_id."""
+        row = self._conn.execute(
+            "SELECT * FROM rank_ledger WHERE entry_id = ?", (entry_id,)
+        ).fetchone()
+        return self._row_to_entry(row) if row is not None else None
+
     def append_decision(
         self,
         request_id: str,
@@ -124,11 +140,25 @@ class SailRankLedgerService:
         ood_rejected: bool,
         ood_reasons: Sequence[str],
         quota_summary: dict[str, int],
+        idempotency_key: str | None = None,
     ) -> SailLedgerEntry:
-        """Append a ranked regatta shortlist and exclusion record to the hash chain."""
+        """Append a ranked regatta shortlist and exclusion record to the hash chain.
+
+        When ``idempotency_key`` is supplied, a retry carrying the same key returns
+        the previously stored entry instead of appending a duplicate chain record
+        (same request + original evidence must not be booked twice).
+        """
         now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            if idempotency_key is not None:
+                prior = self._conn.execute(
+                    "SELECT * FROM rank_ledger WHERE idempotency_key = ?", (idempotency_key,)
+                ).fetchone()
+                if prior is not None:
+                    self._conn.execute("COMMIT")
+                    return self._row_to_entry(prior)
+
             last = self._conn.execute(
                 "SELECT seq_no, entry_hash FROM rank_ledger ORDER BY seq_no DESC LIMIT 1"
             ).fetchone()
@@ -150,36 +180,55 @@ class SailRankLedgerService:
                 "created_at": now_iso,
             }
             entry_hash = compute_entry_hash(prev_hash, payload)
-            self._conn.execute(
-                """
-                INSERT INTO rank_ledger (
-                    entry_id, request_id, skipper_id, config_hash, policy_version,
-                    selected_leg_ids_json, excluded_legs_json, ood_rejected,
-                    ood_reasons_json, quota_summary_json, prev_hash, entry_hash, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    entry_id,
-                    request_id,
-                    skipper_id,
-                    config_hash,
-                    policy_version,
-                    json.dumps(list(selected_leg_ids)),
-                    json.dumps([dict(x) for x in excluded_legs], sort_keys=True),
-                    1 if ood_rejected else 0,
-                    json.dumps(list(ood_reasons)),
-                    json.dumps(dict(quota_summary), sort_keys=True),
-                    prev_hash,
-                    entry_hash,
-                    now_iso,
-                ),
-            )
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO rank_ledger (
+                        entry_id, request_id, skipper_id, config_hash, policy_version,
+                        selected_leg_ids_json, excluded_legs_json, ood_rejected,
+                        ood_reasons_json, quota_summary_json, prev_hash, entry_hash, created_at,
+                        idempotency_key
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entry_id,
+                        request_id,
+                        skipper_id,
+                        config_hash,
+                        policy_version,
+                        json.dumps(list(selected_leg_ids)),
+                        json.dumps([dict(x) for x in excluded_legs], sort_keys=True),
+                        1 if ood_rejected else 0,
+                        json.dumps(list(ood_reasons)),
+                        json.dumps(dict(quota_summary), sort_keys=True),
+                        prev_hash,
+                        entry_hash,
+                        now_iso,
+                        idempotency_key,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                # Concurrent retry racing the same idempotency key: return the
+                # already-booked entry instead of producing a duplicate chain row.
+                self._conn.execute("ROLLBACK")
+                if idempotency_key is not None:
+                    raced = self._conn.execute(
+                        "SELECT * FROM rank_ledger WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if raced is not None:
+                        return self._row_to_entry(raced)
+                raise
             inserted = self._conn.execute(
                 "SELECT * FROM rank_ledger WHERE entry_id = ?", (entry_id,)
             ).fetchone()
             self._conn.execute("COMMIT")
         except Exception:
-            self._conn.execute("ROLLBACK")
+            try:
+                self._conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                # The inner IntegrityError handler may already have rolled back.
+                pass
             raise
 
         self._view_cache.clear()

@@ -59,6 +59,20 @@ def build_parser() -> argparse.ArgumentParser:
     eval_cmd.add_argument("--input", required=True, help="Path to evaluation queries JSON")
     eval_cmd.add_argument("--k", type=int, default=5)
 
+    bay_cmd = sub.add_parser(
+        "bay-roster",
+        help="Issue an idempotent inner-bay training roster gated by warning scope and report freshness",
+    )
+    bay_cmd.add_argument("--input", required=True, help="Path to inner-bay roster request JSON")
+    bay_cmd.add_argument("--no-scoring", action="store_true", help="Skip Welford/safety scoring of admitted legs")
+    bay_cmd.add_argument("--no-ledger", action="store_true", help="Do not append a ledger decision entry")
+
+    bay_update_cmd = sub.add_parser(
+        "bay-warning-update",
+        help="Apply an upstream warning revision and invalidate affected issued inner-bay rosters",
+    )
+    bay_update_cmd.add_argument("--input", required=True, help="Path to upstream warning bulletin JSON")
+
     serve_cmd = sub.add_parser("serve", help="Start standard-library ThreadingHTTPServer")
     serve_cmd.add_argument("--host", default=os.environ.get("SAIL_HOST", "0.0.0.0"))
     serve_cmd.add_argument("--port", type=int, default=int(os.environ.get("SAIL_PORT", "8000")))
@@ -118,6 +132,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             queries = payload.get("queries", []) if isinstance(payload, dict) else payload
             summary = orch.evaluate_offline(queries, k=args.k)
             print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "bay-roster":
+            payload = _load_json_file(args.input)
+            result = orch.issue_inner_bay_roster(
+                payload,
+                persist_ledger=not args.no_ledger,
+                run_scoring=not args.no_scoring,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "bay-warning-update":
+            payload = _load_json_file(args.input)
+            result = orch.apply_inner_bay_warning_update(payload)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "serve":

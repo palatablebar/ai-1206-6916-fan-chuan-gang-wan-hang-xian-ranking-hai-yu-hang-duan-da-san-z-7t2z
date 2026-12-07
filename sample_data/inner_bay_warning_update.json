@@ -1,0 +1,21 @@
+{
+  "bulletin_id": "BUL-20261207-0845-BAY",
+  "update_id": "UPD-20261207-0845",
+  "issued_at": "2026-12-07T08:45:00Z",
+  "note": "Upstream gust line revised to revision 2: the warning range now formally covers INNER_BAY. Any roster issued under revision 1 whose listed segments were only cleared by fresh bay reports must be invalidated.",
+  "warnings": [
+    {
+      "warning_id": "W-OUTER-GUST-0707",
+      "revision": 2,
+      "bulletin_id": "BUL-20261207-0845-BAY",
+      "issued_at": "2026-12-07T08:45:00Z",
+      "sector": "OUTER_CHANNEL",
+      "affected_sectors": ["OUTER_CHANNEL", "INNER_BAY"],
+      "gale_start": "2026-12-07T08:00:00Z",
+      "gale_end": "2026-12-07T12:00:00Z",
+      "peak_gust_knots": 38.0,
+      "severity": "GALE_WARNING",
+      "propagates_to_bay": true
+    }
+  ]
+}

@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .rank_orchestrator import SailRegattaOrchestrator
+from .inner_bay_roster import InnerBayRosterError
 from .regatta_policy_vault import StalePolicyVersionError
 from .skipper_ctx_prep import SkipperRequestError
 from .swell_welford_norm import SeaLegTelemetry
@@ -22,6 +23,10 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/features/normalize", "summary": "Run single-pass Welford sea-state normalization"},
     {"method": "POST", "path": "/api/rank/routes", "summary": "Run full route safety ranking, gust filtering, and mixing"},
     {"method": "POST", "path": "/api/rank/batch", "summary": "Run batch-invariant padded safety scoring"},
+    {"method": "POST", "path": "/api/inner-bay/roster", "summary": "Gate inner-bay segments by warning scope x report freshness; idempotent roster issue"},
+    {"method": "GET", "path": "/api/inner-bay/rosters", "summary": "List issued inner-bay rosters (filter status/request_id)"},
+    {"method": "GET", "path": "/api/inner-bay/roster", "summary": "Fetch one inner-bay roster by roster_id or request_id"},
+    {"method": "POST", "path": "/api/inner-bay/warnings/update", "summary": "Apply upstream warning revision and invalidate affected rosters"},
     {"method": "GET", "path": "/api/policy/active", "summary": "Inspect active regatta policy snapshot"},
     {"method": "GET", "path": "/api/policy/versions", "summary": "List historical regatta policy versions"},
     {"method": "POST", "path": "/api/policy/publish", "summary": "Publish new policy version with optimistic lock"},
@@ -32,6 +37,33 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/ledger/export", "summary": "Atomically export ledger JSON via os.replace"},
     {"method": "POST", "path": "/api/eval/probe", "summary": "Evaluate NDCG@K, MRR, and diversity entropy"},
 ]
+
+# Compatibility aliases for the inner-bay roster capability (same handlers).
+BAY_ROSTER_ISSUE_PATHS = frozenset(
+    {
+        "/api/inner-bay/roster",
+        "/api/inner-bay/rosters",
+        "/api/inner-bay/list",
+        "/api/inner-bay/issue",
+        "/api/bay/roster",
+        "/api/bay-roster",
+    }
+)
+BAY_ROSTER_LIST_PATHS = frozenset(
+    {"/api/inner-bay/rosters", "/api/inner-bay/lists", "/api/bay/rosters", "/api/bay-lists"}
+)
+BAY_ROSTER_GET_PATHS = frozenset(
+    {"/api/inner-bay/roster", "/api/bay/roster", "/api/bay-roster"}
+)
+BAY_WARNING_UPDATE_PATHS = frozenset(
+    {
+        "/api/inner-bay/warnings/update",
+        "/api/inner-bay/warning/update",
+        "/api/inner-bay/invalidate",
+        "/api/bay/warnings/update",
+        "/api/warnings/update",
+    }
+)
 
 
 def _make_handler(orchestrator: SailRegattaOrchestrator) -> type[BaseHTTPRequestHandler]:
@@ -112,6 +144,33 @@ def _make_handler(orchestrator: SailRegattaOrchestrator) -> type[BaseHTTPRequest
                 self._send_json(HTTPStatus.OK, orchestrator.ledger.verify_hash_chain().to_dict())
                 return
 
+            if path in BAY_ROSTER_LIST_PATHS:
+                status = query.get("status", [None])[0]
+                request_id = query.get("request_id", [None])[0]
+                limit = int(query.get("limit", ["50"])[0])
+                self._send_json(
+                    HTTPStatus.OK,
+                    orchestrator.list_inner_bay_rosters(
+                        status=status, request_id=request_id, limit=limit
+                    ),
+                )
+                return
+
+            if path in BAY_ROSTER_GET_PATHS:
+                roster_id = query.get("roster_id", query.get("id", [None]))[0]
+                request_id = query.get("request_id", [None])[0]
+                roster_view = orchestrator.get_inner_bay_roster(
+                    roster_id=roster_id, request_id=request_id
+                )
+                if roster_view is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "ROSTER_NOT_FOUND", "roster_id": roster_id, "request_id": request_id},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, roster_view)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
 
         def do_POST(self) -> None:
@@ -151,6 +210,20 @@ def _make_handler(orchestrator: SailRegattaOrchestrator) -> type[BaseHTTPRequest
                     self._send_json(HTTPStatus.OK, res)
                     return
 
+                if path in BAY_ROSTER_ISSUE_PATHS:
+                    persist = bool(body.get("persist_ledger", True))
+                    run_scoring = bool(body.get("run_scoring", True))
+                    res = orchestrator.issue_inner_bay_roster(
+                        body, persist_ledger=persist, run_scoring=run_scoring
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path in BAY_WARNING_UPDATE_PATHS:
+                    res = orchestrator.apply_inner_bay_warning_update(body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
                 if path == "/api/policy/publish":
                     receipt = orchestrator.publish_policy(body)
                     self._send_json(HTTPStatus.OK, receipt.to_dict())
@@ -175,6 +248,8 @@ def _make_handler(orchestrator: SailRegattaOrchestrator) -> type[BaseHTTPRequest
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
             except SkipperRequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code, "message": exc.message})
+            except InnerBayRosterError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code, "message": exc.message})
             except StalePolicyVersionError as exc:
                 self._send_json(

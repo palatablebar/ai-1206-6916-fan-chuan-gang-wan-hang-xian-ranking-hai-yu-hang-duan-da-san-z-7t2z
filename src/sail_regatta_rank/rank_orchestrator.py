@@ -14,6 +14,7 @@ from .gust_window_rerank import (
     GustWindowRerankService,
     RegattaTimeDecayConfig,
 )
+from .inner_bay_roster import InnerBayRosterError, InnerBayRosterService
 from .leg_safety_ranker import (
     LegCandidateInput,
     LegSafetyRankerService,
@@ -59,6 +60,7 @@ class SailRegattaOrchestrator:
         self.gust_rerank = GustWindowRerankService()
         self.policy_vault = RegattaPolicyVaultService(self._db_path)
         self.ledger = SailRankLedgerService(self._db_path)
+        self.inner_bay_roster = InnerBayRosterService(self._db_path)
         self.eval_suite = RegattaEvalSuiteService()
 
         # Subscribe downstream caches to policy version/config_hash rotation broadcasts.
@@ -107,6 +109,7 @@ class SailRegattaOrchestrator:
     def close(self) -> None:
         self.policy_vault.close()
         self.ledger.close()
+        self.inner_bay_roster.close()
         self.store.close()
 
     def rank_regatta_routes(
@@ -336,6 +339,187 @@ class SailRegattaOrchestrator:
         self._sync_downstream_configs(receipt.snapshot)
         return receipt
 
+    # ------------------------------------------------------- inner-bay roster
+    def issue_inner_bay_roster(
+        self,
+        payload: dict[str, Any],
+        persist_ledger: bool = True,
+        run_scoring: bool = True,
+    ) -> dict[str, Any]:
+        """Gate inner-bay segments by warning scope x report freshness, book the
+        exclusion items in the hash-chain ledger (idempotent on request+evidence),
+        and run Welford normalization + safety scoring over admitted legs only.
+        """
+        active_policy = self.policy_vault.get_active_policy()
+        roster = self.inner_bay_roster.issue_roster(payload)
+        result = roster.to_dict()
+        result["config_hash"] = active_policy.config_hash
+        result["policy_version"] = active_policy.version
+
+        ledger_entry = None
+        idempotency_key = f"inner-bay-roster:{roster.idempotency_key}"
+        if roster.ledger_entry_id:
+            # Replay of a previously booked roster: never append a second entry.
+            ledger_entry = self.ledger.get_entry_by_id(roster.ledger_entry_id)
+        elif persist_ledger:
+            quota_by_sector: dict[str, int] = {}
+            for decision in roster.eligible:
+                quota_by_sector[decision.sector] = quota_by_sector.get(decision.sector, 0) + 1
+            ledger_entry = self.ledger.append_decision(
+                request_id=roster.request_id,
+                skipper_id=roster.skipper_id,
+                config_hash=active_policy.config_hash,
+                policy_version=active_policy.version,
+                selected_leg_ids=[decision.leg_id for decision in roster.eligible],
+                excluded_legs=[decision.to_ledger_exclusion() for decision in roster.excluded],
+                ood_rejected=False,
+                ood_reasons=(),
+                quota_summary=quota_by_sector,
+                idempotency_key=idempotency_key,
+            )
+            self.inner_bay_roster.attach_ledger(
+                roster.roster_id, ledger_entry.entry_id, ledger_entry.seq_no
+            )
+        result["ledger_entry"] = ledger_entry.to_dict() if ledger_entry is not None else None
+
+        if run_scoring and roster.eligible:
+            result["scoring"] = self._score_inner_bay_eligible(payload, roster)
+        else:
+            result["scoring"] = None
+        return result
+
+    def _score_inner_bay_eligible(self, payload: dict[str, Any], roster: Any) -> dict[str, Any]:
+        """Run Welford standardization and airworthiness scoring for admitted legs only."""
+        req_source = payload.get("request")
+        req_fields = req_source if isinstance(req_source, dict) else payload
+        prep_payload: dict[str, Any] = {
+            key: value
+            for key, value in req_fields.items()
+            if key not in ("request_id", "skipper_id", "slot_start", "slot_end", "as_of")
+        }
+        prep_payload.update(
+            {
+                "request_id": roster.request_id,
+                "skipper_id": roster.skipper_id,
+                "slot_start": roster.slot_start_utc,
+                "slot_end": roster.slot_end_utc,
+            }
+        )
+        prep = self.skipper_prep.prepare(prep_payload)
+
+        raw_items = InnerBayRosterService._extract_leg_items(payload)
+        raw_by_id: dict[str, dict[str, Any]] = {
+            str(item.get("leg_id")): item for item in raw_items if item.get("leg_id")
+        }
+
+        telemetry_items: list[SeaLegTelemetry] = []
+        for decision in roster.eligible:
+            item = raw_by_id.get(decision.leg_id)
+            if item is None:
+                item = {
+                    "leg_id": decision.leg_id,
+                    "sector": decision.sector,
+                    "swell_height_m": decision.swell_height_m or 0.8,
+                    "gust_knots": decision.gust_knots or 14.0,
+                    "distance_nm": 5.0,
+                    "tidal_drift_knots": 0.4,
+                    "depth_margin_m": 2.0,
+                    "base_safety_logit": 2.8,
+                }
+            telemetry_items.append(SeaLegTelemetry.from_dict(item))
+
+        norm_report = self.welford_norm.normalize_batch(telemetry_items)
+        norm_by_id = {item.leg_id: item for item in norm_report.normalized_legs}
+
+        ranker_inputs: list[LegCandidateInput] = []
+        for decision in roster.eligible:
+            item = raw_by_id.get(decision.leg_id, {})
+            norm_leg = norm_by_id[decision.leg_id]
+            ranker_inputs.append(
+                LegCandidateInput(
+                    leg_id=decision.leg_id,
+                    sector=str(item.get("sector") or decision.sector),
+                    base_logit=float(
+                        item.get("base_logit", item.get("base_safety_logit", 2.5))
+                    ),
+                    sea_state_index=norm_leg.sea_state_index,
+                    gust_knots=float(item.get("gust_knots", decision.gust_knots or 14.0)),
+                    swell_height_m=float(
+                        item.get("swell_height_m", decision.swell_height_m or 0.8)
+                    ),
+                    min_depth_m=float(item.get("min_depth_m", 3.0)),
+                    vessel_draft_m=prep.draft_m,
+                    vessel_class=prep.vessel_class,
+                    cert_rank=prep.cert_rank,
+                    min_cert_rank=int(item.get("min_cert_rank", 1)),
+                    buoy_visibility=float(item.get("buoy_visibility", 0.9)),
+                    is_padding=False,
+                )
+            )
+
+        safety_res = self.safety_ranker.score_request(prep.request_id, ranker_inputs)
+        return {
+            "skipper_context": prep.to_dict(),
+            "welford": norm_report.to_dict(),
+            "safety_ranking": safety_res.to_dict(),
+        }
+
+    def apply_inner_bay_warning_update(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply an upstream warning revision and invalidate affected issued rosters."""
+        receipt = self.inner_bay_roster.apply_warning_update(payload)
+        return receipt.to_dict()
+
+    def list_inner_bay_rosters(
+        self,
+        status: str | None = None,
+        request_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        rosters = self.inner_bay_roster.list_rosters(
+            status=status, request_id=request_id, limit=limit
+        )
+        return {"rosters": [roster.to_dict() for roster in rosters]}
+
+    def get_inner_bay_roster(
+        self,
+        roster_id: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if roster_id:
+            roster = self.inner_bay_roster.get_roster(roster_id)
+        elif request_id:
+            roster = self.inner_bay_roster.get_latest_roster_by_request(request_id)
+        else:
+            raise InnerBayRosterError("BAD_REQUEST", "Provide roster_id or request_id")
+        return roster.to_dict() if roster is not None else None
+
+    # Alternate entry-point names for the same inner-bay roster capability.
+    def build_inner_bay_roster(
+        self,
+        payload: dict[str, Any],
+        persist_ledger: bool = True,
+        run_scoring: bool = True,
+    ) -> dict[str, Any]:
+        return self.issue_inner_bay_roster(
+            payload, persist_ledger=persist_ledger, run_scoring=run_scoring
+        )
+
+    def create_inner_bay_roster(
+        self,
+        payload: dict[str, Any],
+        persist_ledger: bool = True,
+        run_scoring: bool = True,
+    ) -> dict[str, Any]:
+        return self.issue_inner_bay_roster(
+            payload, persist_ledger=persist_ledger, run_scoring=run_scoring
+        )
+
+    def update_upstream_warnings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.apply_inner_bay_warning_update(payload)
+
+    def invalidate_inner_bay_rosters(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.apply_inner_bay_warning_update(payload)
+
     def evaluate_offline(self, raw_cases: Sequence[dict[str, Any]], k: int = 5) -> dict[str, Any]:
         cases = [EvalQueryCase.from_dict(item) for item in raw_cases]
         summary = self.eval_suite.evaluate_suite(cases, k=k).to_dict()
@@ -355,6 +539,8 @@ class SailRegattaOrchestrator:
         requests_doc = self._load_json_if_exists(sdir / "skipper_requests_mixed.json") or {}
         gale_doc = self._load_json_if_exists(sdir / "gale_windows_dirty.json") or {}
         eval_doc = self._load_json_if_exists(sdir / "eval_regatta_edge.json") or {}
+        roster_doc = self._load_json_if_exists(sdir / "inner_bay_roster_request.json")
+        warning_update_doc = self._load_json_if_exists(sdir / "inner_bay_warning_update.json")
 
         reqs = requests_doc.get("requests", [])
         clean_req = reqs[0] if reqs else {
@@ -368,12 +554,42 @@ class SailRegattaOrchestrator:
         warnings = gale_doc.get("warnings", [])
         ranked = self.rank_regatta_routes(clean_req, gale_warnings=warnings, top_k=5)
         eval_summary = self.evaluate_offline(eval_doc.get("queries", []), k=5)
+
+        # Inner-bay roster flow: issue the usable list under the offshore gust
+        # warning + report freshness gate, replay once to prove idempotency, then
+        # apply the upstream revision that expands the warning into the inner bay.
+        roster_section: dict[str, Any] | None = None
+        invalidation_section: dict[str, Any] | None = None
+        if isinstance(roster_doc, dict) and roster_doc.get("legs"):
+            roster_issued = self.issue_inner_bay_roster(roster_doc)
+            roster_replayed = self.issue_inner_bay_roster(roster_doc)
+            roster_section = {
+                "issued": roster_issued,
+                "replay": {
+                    "roster_id": roster_replayed["roster_id"],
+                    "replay": roster_replayed["replay"],
+                    "ledger_entry_id": roster_replayed["ledger_entry_id"],
+                    "ledger_seq_no": roster_replayed["ledger_seq_no"],
+                },
+            }
+            if isinstance(warning_update_doc, dict) and warning_update_doc.get("warnings"):
+                invalidation_section = self.apply_inner_bay_warning_update(warning_update_doc)
+                roster_after = self.get_inner_bay_roster(
+                    roster_id=roster_issued["roster_id"]
+                )
+                roster_section["after_warning_update"] = {
+                    "status": roster_after["status"] if roster_after else None,
+                    "invalidation": roster_after["invalidation"] if roster_after else None,
+                }
+
         chain_check = self.ledger.verify_hash_chain().to_dict()
 
         return {
             "mode": "demo",
             "active_policy": self.policy_vault.get_active_policy().to_dict(),
             "ranked_result": ranked,
+            "inner_bay_roster": roster_section,
+            "inner_bay_warning_update": invalidation_section,
             "eval_summary": eval_summary,
             "ledger_chain_verification": chain_check,
         }
